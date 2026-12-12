@@ -1,11 +1,10 @@
-# SeqPal — tokenization-as-a-service on Sequentia
+# SeqPal: tokenization-as-a-service on Sequentia
 
-SeqPal is an end-to-end tokenization-as-a-service platform domiciled in Próspera
-ZEDE that lets issuers structure, issue, and service compliant security tokens on
-**Sequentia**, a Bitcoin sidechain for asset tokenization and disintermediated
-exchanges. Restricted assets are issued and enforced
-through **OpenAMP**, the open-source policy-server layer for issuer-governed
-assets (KYC whitelists, categories, velocity, vesting, freeze, clawback).
+SeqPal is a proof-of-concept tokenization-as-a-service platform: issuers
+structure, issue and service security tokens on Sequentia, with transfer
+restrictions enforced through OpenAMP. **OpenAMP** is the open-source
+policy-server layer for issuer-governed assets (KYC whitelists, categories,
+velocity, vesting, freeze, clawback).
 
 This repo is the SeqPal product PoC: a faithful front-end plus a Go backend
 that **actually issues restricted assets on the Sequentia testnet** through a
@@ -73,7 +72,7 @@ registrar steps are simulated so the flow can be walked end to end.
   tokens are always created in the open. A network-enforced token's supply is
   final, and the deploy says so instead of asking.
 - Clawback is on by default, and the on-chain contract commits to a `terms_hash`
-  binding SeqPal's compliance configuration (structure, jurisdiction matrix, deal
+  binding the issuance's rule configuration (structure, jurisdiction matrix, deal
   terms) to the asset.
 - Confidentiality is a per-transfer choice, not an asset property. Every deploy
   is a transparent mint (Sequentia is transparent by default), and any holder may
@@ -224,7 +223,7 @@ recovery.
 - **The seven-step issuer onboarding flow** (the centrepiece):
   1. Identity & principal — who applies/owns the new LLC (issuing as an individual
      is Native Equity only; SPV / Debt / DR require a corporate KYB principal). The
-     new Próspera LLC is the issuer of record.
+     flow records the new LLC as the issuer.
   2. Structure — choose an issuance structure (KYB-only ones are locked for
      individual applicants).
   3. Holders & enforcement — who may hold the token and the enforcement
@@ -356,6 +355,5 @@ Vite · React · React Router · Tailwind CSS · `@noble/curves` (secp256k1) · 
 
 ---
 
-*SeqPal is a technology and services provider; it is not a law firm and does not
-provide legal, tax, or investment advice. Nothing here is an offer to sell or a
-solicitation to buy any security. This is a testnet proof of concept.*
+*This is a testnet proof of concept. Nothing here is legal, tax or investment
+advice, or an offer to sell or a solicitation to buy any security.*
