@@ -1,4 +1,4 @@
-# The whole gate CLAUDE.md names, on every pull request and on main: the web app's `npm test`
+# The full test and build gate on every pull request and on main: the web app's `npm test`
 # (eslint no-undef + node --test) and production build, and seqpald's build and tests. The build
 # runs on Node 18 and seqpald on Go 1.25.0, what the testnet server builds SeqPal with. `npm test`
 # runs on Node 22: the app's code is the browser's and uses its global `crypto`, which Node only

@@ -318,15 +318,28 @@ Browser (React SPA, served by seqpald)
         └── Sequentia node (broadcast issuance tx)
 ```
 
-- `src/lib/api.js` and `src/lib/openamp.js` — clients for seqpald and for
-  OpenAMP's public endpoints. Same-origin behind Caddy in production
-  (`/seqpal/`, `/openamp/`).
-- `seqpald/` — the Go backend and the platform's books and records: a SQLite
-  database (accounts, issuances, subscriptions, documents, the hash-chained
-  audit log) plus the per-offering escrow enclave key it uses to settle
-  closings. Holder keys never leave the holder's wallet. seqpald also holds the OpenAMP
-  issuer token, which must never reach a browser, and is the only party that
-  calls the issuer API.
+- `src/` — the React + Vite single-page app (`src/lib/api.js` and
+  `src/lib/openamp.js` talk to `seqpald` and OpenAMP's public endpoints,
+  same-origin behind Caddy in production at `/seqpal/` and `/openamp/`).
+- `seqpald/` — the Go backend (its own Go module) serving both the built SPA
+  with history-API fallback and `/api/*`, plus the platform's books and records:
+  a SQLite database (accounts, issuances, subscriptions, documents, the
+  hash-chained audit log) and the per-offering escrow enclave key used to settle
+  closings. Holder keys never leave the holder's wallet. `seqpald` also holds
+  the OpenAMP issuer bearer token, which must never reach a browser, and is the
+  only party that calls the issuer API.
+- `scripts/` — `live-probe.sh`, the `e2e/` driver, the `regenesis/` runbook
+  scripts, and regtest proofs against a real Sequentia node:
+  `regtest-escrow.sh` (the escrow covenant and single-transaction
+  distributions), `regtest-payouts.sh` (distributions and refunds paid to
+  wallets against a payment service), and `regtest-supply-cap.sh` (token supply
+  caps through the UI against a real `openampd`).
+- `seqpald/M*-CONTRACT.md` — per-milestone contracts, each paired with a
+  matching `m*_test.go`.
+
+Node and consensus conventions live in the
+[`Sequentia`](https://github.com/ConcatenaLabs/Sequentia) repository, and the
+policy server lives in [`openamp`](https://github.com/ConcatenaLabs/openamp).
 
 ## Running locally
 
@@ -335,19 +348,195 @@ npm install
 npm run dev      # http://localhost:5173; proxies /seqpal and /openamp to LOCAL backends
                  # (127.0.0.1:8730 and :8722). Set VITE_SEQPAL_API / VITE_OPENAMP_API to
                  # aim at the live testnet; that mints real assets.
-npm test         # pure-logic + signed-statement unit suite
+npm run preview  # preview the production build
+npm test         # eslint (no-undef) + node --test (pure-logic + signed-statement unit suite)
 npm run build    # production build to dist/
 ```
 
-To run the backend against your own node:
+To build and test the Go backend, or run it against your own node:
 
 ```bash
-cd seqpald && go build -o seqpald .
+cd seqpald && go build ./... && go test ./...
+go build -o seqpald .
 OPENAMPD_URL=http://127.0.0.1:8722 OPENAMPD_ISSUER_TOKEN=<token> ./seqpald
 ```
 
+CI (`.github/workflows/tests.yml`) runs `npm run build`, `npm test`, and
+`cd seqpald && go build ./... && go test ./...` on every pull request and on
+`main`. Tests requiring a regtest node, a payment-service harness, or a browser
+skip themselves when those dependencies are absent.
+
+`eslint` intentionally enforces only `no-undef`: Vite resolves only module
+boundaries, so an unbound identifier inside a module compiles without error and
+surfaces as a `ReferenceError` at runtime. Keeping the linter scoped to
+`no-undef` ensures real breakage is never buried under style noise.
+
 Every configuration variable is listed in `seqpald/DEPLOY.md`, which also
 documents deployment to the testnet box.
+
+## Engineering invariants
+
+### Custody, wallets, and identities
+
+- **SeqPal is never a wallet.** It generates no keys, holds no holder keys,
+  unlocks none, and stores no key-at-rest format; only x-only public keys or
+  public `pkh(...)` descriptors reach `seqpald`. `src/lib/statements.js` defines
+  signable bytes, `src/lib/wallet.js` requests wallet signatures via
+  `openampGetIdentity`, `openampSignTagged`, and `openampSignSpend`, and
+  `test/logic.test.js` fails if a signer or key generator appears under `src/`.
+- **Never hand a wallet a raw digest to sign.** Application statements are
+  domain-tagged, and enclave spends pass the full transaction so the wallet
+  recomputes every sighash itself. Because the enclave key is half of the 2-of-2
+  guarding restricted assets, signing raw digests over it creates a signing
+  oracle.
+- **Account identity types and wallet links.** `accounts.identity` records how
+  an account was created (`aid` for an OpenAMP enclave account, `xpub` for a
+  descriptor-backed wallet). `requireEnclave` refuses OpenAMP paths for
+  descriptor-only accounts, and `handleDeploy` refuses `serviced` and `bearer`
+  deploys for them (serviced mints into an enclave; bearer requires a BIP340
+  freeze signature). Only `network` deploys are permitted without an enclave,
+  and `initialHolderKey` accepts only the account's own enclave key or a key
+  verified by `keyDerivesFromAccount` from a linked wallet.
+  `POST /api/auth/attach-enclave` upgrades an `xpub` account in place while
+  keeping its account id. Descriptor handling (`getdescriptorinfo`,
+  `deriveaddresses`, `verifymessage`) runs on the node without a wallet.
+- **Linked wallets and enclave checks.** `account_wallets` stores all wallets
+  linked to one SeqPal ID; signing in with any linked wallet resolves to that
+  account via `AccountByDescriptor` or `AccountByEnclaveKey`. Always check
+  `s.hasEnclave(acct)` rather than reading `acct.Identity` directly.
+- **Two account IDs.** `accounts.aid` is the permanent SeqPal account id, while
+  `openampd` only knows the account id derived from the enclave key; the two
+  coincide only for accounts founded on an enclave. Never pass `acct.AID`
+  directly to `openampd` — resolve it through `enclaveAIDOf` or `openampAIDFor`
+  (`seqpald/wallets.go`), which return an empty string when no enclave is
+  attached, and use `writeCategoriesFor(claimsAID, enclaveAID)`.
+- **Canonicalizing stored descriptors.** `toPKH` strips the descriptor checksum,
+  and `deriveaddresses` rejects descriptors without a checksum. Always pass
+  stored descriptors through `pkhForm` before deriving addresses or verifying
+  key ownership.
+- **Whitelist requests.** `whitelist_requests` requires proving control of the
+  requested key (`descriptor` derived from a linked wallet, or `signature` from
+  that key). Approval records the issuer's decision; `included` is set only by
+  `noteWhitelistInclusions` when a published unfreeze policy change includes the
+  key (a freeze removes keys).
+- **Dual signable statement forms.** `signable` / `signableOf`
+  (`seqpald/statement_proof.go`) return `sign_this` (canonical bytes for tagged
+  signing), `tag`, and `sign_this_message` (plain message text for ordinary
+  wallets), and `verifyAccountStatement` accepts either. Every holder-signed
+  flow (mandates, closing, market-abuse, documents, attestations, holding
+  proofs) must use `signable`/`verifyAccountStatement` (paired with
+  `OfflineSignature` in the SPA) rather than `verifyKeyStatement(acct.XOnly, ...)`,
+  which fails for descriptor-only accounts. `verifyKeyStatement` is reserved for
+  statements that must come from one specific key (holding-proof outpoints and
+  whitelist-request keys).
+- **Issuer API boundary.** Never add a route that proxies a browser request
+  directly to OpenAMP's bearer-gated issuer endpoints, and never move holder key
+  material server-side.
+
+### Identity verification and compliance
+
+- **Asynchronous provider seam.** SeqPal runs no internal watchlist or
+  synchronous verification. `POST /api/id/verify` records claims as `submitted`
+  without granting eligibility and submits a check to `s.idv`. Outcomes arrive
+  at `POST /api/id/verify/callback` (authenticated by
+  `SEQPALD_IDV_CALLBACK_SECRET` and idempotent) and take effect exclusively in
+  `applyAdjudication`: clear verifies and stamps categories, reject refuses and
+  freezes, and resubmission moves to `needs_info`. Refusals are terminal
+  (`handleIDVerify` rejects over `refused` and `submitted`; only `needs_info`
+  permits another attempt).
+- **Verification fee gating and locking.** `requireVerificationFee` gates both
+  submit paths on an unspent account-scoped `fee_invoices` row (`kyc`, or `kyb`
+  per business, keyed by `aid` and `subject`) before calling the provider,
+  returning 402 with no writes if unpaid. Each paid invoice covers one check
+  (`check_id`) plus any provider-requested resubmission
+  (`continuesAnOpenCheck`). Both submit paths acquire `verifyMu` for the account
+  before reading check or fee state so concurrent submissions cannot reuse a
+  single payment. `GET /api/id/fees` is read-only. Submitted state is never
+  treated as verified anywhere, including on the passport or entity views (an
+  entity's `submitted` and `verified` states come from its verification check,
+  never from treasury key provisioning).
+- **Check kind separation and business adjudication.** Business checks are filed
+  under the controller's account id, so `LatestVerificationCheck` takes a `kind`
+  (personal identity queries pass `"identity"`). `applyAdjudication` branches on
+  `check.Kind` first: `applyBusinessAdjudication` records the outcome on the
+  entity's check and freezes the entity treasury on refusal without affecting
+  the controller's personal claims or enclave. `POST /api/id/entities/{id}/verify`
+  must not re-submit an already-open check.
+- **Reconciliation and rollback.** `runIDVReconcileCron` polls
+  `idvProvider.PollCheck` for checks outstanding past `SEQPALD_IDV_GRACE_SECS`.
+  `CompleteVerificationCheck` records only the first outcome, so all steps
+  before it in `applyAdjudication` must remain idempotent. If submitting to the
+  provider fails, `handleIDVerify` restores the prior claims state (deleting
+  newly written claims if none existed). On refusal, `applyAdjudication` returns
+  an error if the policy-server freeze or category strip fails so the callback
+  returns 500 and reconciliation retries.
+- **Compliance across all account types.** Update and refuse the claims record
+  first (the sole enforcement path for descriptor-only IDs), then call
+  `freezeAtPolicyServer` and `stampCategories`, which treat accounts without an
+  enclave as a no-op rather than failing the compliance action.
+
+### Fees, escrow, deploy, and payouts
+
+- **Fee crediting and uniqueness.** `watchFeeDeposits` credits an invoice only
+  when confirmed deposits at a quoted address satisfy `FeeQuote.covers`. Quotes
+  are stored per rail, watched concurrently, and reused on re-quote; quoting
+  acquires `st.LockFee(invoice)` and re-reads the row before updating. Unique
+  indexes prevent duplicate account fees (`aid, kind, subject`), offering fees
+  (`issuance_id, kind`), and enclave keys (`kind, ref_id`). The enclave-key
+  migration never deletes duplicates and intentionally prevents startup if any
+  exist.
+- **Published pricing and escrow fee accounting.** `publishedSetupFeeUSD`
+  computes setup fees from an offering's committed terms (`structure`,
+  `is_public`, `raise`, `unit`, `fields.collateral`), matching
+  `src/data/pricing.js` (verified by `seqpald/pricing_consistency_test.go`). An
+  unpriced structure is an error rather than a free deploy, and
+  `SEQPALD_SETUP_FEE_USD` is an override. Escrow fees accrue from `escrow_from`,
+  are fixed once at release by `escrowFeeFor` (never repriced on retry,
+  reconcile, or refund), apply the offering-level minimum and cap across all
+  escrowed funds, and record any shortfall as owed rather than taking more than
+  the funds held.
+- **Deploy idempotency.** `handleDeploy` acquires `st.LockIssuance` before
+  checking `DeployByIdem` so concurrent requests cannot mint duplicate assets.
+- **Escrow covenant and closing order.** USDX subscriptions use the
+  `sequentia/subscription-escrow` template vendored in `seqpald/covenants/`
+  (`seqpald/escrow_covenant.go`, `seqpald/M14-CONTRACT.md`). `seqpald` reads
+  covenant UTXOs directly via `scantxoutset` and `gettxout` rather than through
+  `seqpal-escrow`. Closing delivers tokens first and releases funds second, and
+  network fees on covenant spends are paid in the payment asset out of the
+  escrowed coins.
+- **Distributions and wallet payouts.** Wallet payouts (`seqpald/payouts.go`,
+  `seqpald/PAYOUTS.md`) record a payment reference only when the payment
+  service's public status matches the exact asset, enclave keys, and amounts.
+  Single-transaction distributions (`seqpald/distribution_tx.go`) verify every
+  holder's output and persist the raw transaction bytes and txid before
+  broadcasting. `restrictedAsset` rejects restricted assets (including any asset
+  known to the policy server) as the paid asset for wallet payouts. User-facing
+  SPA pages must not name the payment service or its protocol (enforced by
+  `test/payouts.test.js`); repository docs may.
+- **Custodial paths.** The remaining custodial flows are the native tBTC rail
+  (`seqpal-btc-escrow`), corporate-action dividend claims funded through
+  `seqpal-escrow`, and legacy subscriptions or distribution runs funded into
+  `seqpal-escrow` prior to the escrow covenant.
+
+### Gotchas, secrets, and deployment
+
+- **`precision: 0` is a real value, not unset.** Integer-only assets use
+  precision `0`; distinguish an explicit `0` from an absent field on both sides
+  of the SeqPal/OpenAMP boundary rather than substituting a default.
+- **External issuer keys only.** Every deploy uses an external issuer key; there
+  is no platform-held issuer key path.
+- **`terms_hash` stability.** Changing any input to `terms_hash` changes every
+  derived asset id.
+- **Public copy is substantive.** User-facing copy reflects regulatory and
+  licensing positioning; treat copy changes as substantive rather than cosmetic.
+- **Secrets and vendoring.** Keep `seqpald/seqpald`, `seqpald/*.db*`,
+  `seqpald/sanctions-cache/`, `*.env`, and `seqpald/vendor/` gitignored. The
+  repository is public; supply configuration and the OpenAMP issuer token via
+  server environment files only. `seqpald/vendor/` is intentionally omitted so
+  builds resolve from the Go module cache.
+- **Pull-only deployment.** The server pulls this repository from GitHub and
+  builds locally (see `seqpald/DEPLOY.md`). Do not edit source directly on the
+  server or copy binaries onto it.
 
 ## Tech
 

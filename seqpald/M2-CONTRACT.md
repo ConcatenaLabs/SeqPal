@@ -10,7 +10,7 @@ rules, and a transfer to an ineligible AID gets a real 403 from openampd.
 > arrives on an authenticated callback. There is no review queue, no reviewer and
 > no `pending_review`. What this milestone contracted for is left as written,
 > because that is what a milestone contract is; for what the platform does now,
-> read the verification rules in `../CLAUDE.md` and `idv.go`.
+> read the verification rules in `../README.md` and `idv.go`.
 
 ## 0. The one-line goal
 
